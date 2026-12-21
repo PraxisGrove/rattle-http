@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! RFC 9112 Section 7.1 `Transfer-Encoding: chunked` streaming decoder and encoder.
+
+use crate::message::HttpError;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    ReadSize,
+    ReadData(usize),
+    ReadDataCr,
+    ReadDataLf,
+    ReadTrailers,
+    Done,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChunkedDecoder {
+    state: State,
+    line_buf: Vec<u8>,
+}
+
+impl ChunkedDecoder {
+    pub fn new() -> ChunkedDecoder {
+        ChunkedDecoder {
+            state: State::ReadSize,
+            line_buf: Vec::with_capacity(64),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.state == State::Done
+    }
+
+    /// Feeds raw chunked wire bytes into `out_body`, returning `(wire_bytes_consumed, is_done)`.
+    pub fn decode(&mut self, input: &[u8], out_body: &mut Vec<u8>) -> Result<(usize, bool), HttpError> {
+        let mut pos = 0;
+        while pos < input.len() {
+            match self.state {
+                State::Done => break,
+                State::ReadSize => {
+                    let b = input[pos];
+                    pos += 1;
+                    self.line_buf.push(b);
+                    if self.line_buf.len() > 128 {
+                        return Err(HttpError::InvalidChunkSize);
+                    }
+                    if self.line_buf.ends_with(b"\r\n") {
+                        let line = &self.line_buf[..self.line_buf.len() - 2];
+                        let hex_part = match line.iter().position(|&c| c == b';') {
+                            Some(semi) => &line[..semi],
+                            None => line,
+                        };
+                        let size = parse_hex_usize(hex_part)?;
+                        self.line_buf.clear();
+                        if size == 0 {
+                            self.state = State::ReadTrailers;
+                        } else {
+                            self.state = State::ReadData(size);
+                        }
+                    }
+                }
+                State::ReadData(rem) => {
+                    let avail = input.len() - pos;
+                    let take = if avail < rem { avail } else { rem };
+                    out_body.extend_from_slice(&input[pos..pos + take]);
+                    pos += take;
+                    if take == rem {
+                        self.state = State::ReadDataCr;
+                    } else {
+                        self.state = State::ReadData(rem - take);
+                    }
+                }
+                State::ReadDataCr => {
+                    if input[pos] != b'\r' {
+                        return Err(HttpError::MalformedChunkFraming);
+                    }
+                    pos += 1;
+                    self.state = State::ReadDataLf;
+                }
+                State::ReadDataLf => {
+                    if input[pos] != b'\n' {
+                        return Err(HttpError::MalformedChunkFraming);
+                    }
+                    pos += 1;
+                    self.state = State::ReadSize;
+                }
+                State::ReadTrailers => {
+                    let b = input[pos];
+                    pos += 1;
+                    self.line_buf.push(b);
+                    if self.line_buf.len() > 8192 {
+                        return Err(HttpError::HeaderTooLarge);
+                    }
+                    if self.line_buf == b"\r\n" || self.line_buf.ends_with(b"\r\n\r\n") {
+                        self.line_buf.clear();
+                        self.state = State::Done;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((pos, self.state == State::Done))
+    }
+}
+
+fn parse_hex_usize(raw: &[u8]) -> Result<usize, HttpError> {
+    let mut s = raw;
+    while let Some(&first) = s.first() {
+        if first == b' ' || first == b'\t' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last == b' ' || last == b'\t' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() {
+        return Err(HttpError::InvalidChunkSize);
+    }
+    let mut acc = 0usize;
+    for &b in s {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'f' => (b - b'a' + 10) as usize,
+            b'A'..=b'F' => (b - b'A' + 10) as usize,
+            _ => return Err(HttpError::InvalidChunkSize),
+        };
+        acc = acc
+            .checked_mul(16)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or(HttpError::ChunkSizeOverflow)?;
+    }
+    Ok(acc)
+}
+
+pub fn encode_chunk(payload: &[u8], out: &mut Vec<u8>) {
+    if payload.is_empty() {
+        return;
+    }
+    let hex = format!("{:x}\r\n", payload.len());
+    out.extend_from_slice(hex.as_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(b"\r\n");
+}
+
+pub fn encode_chunk_end(out: &mut Vec<u8>) {
+    out.extend_from_slice(b"0\r\n\r\n");
+}

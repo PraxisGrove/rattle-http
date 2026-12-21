@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-http`: Sans-I/O HTTP/1.1 (RFC 9112), Chunked Transfer, and Server-Sent Events (SSE) for Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+pub mod chunked;
+pub mod message;
+pub mod sse;
+
+pub use chunked::{ChunkedDecoder, encode_chunk, encode_chunk_end};
+pub use message::{
+    BodyFraming, Header, HttpError, Method, RequestHead, ResponseHead, encode_request,
+    encode_response, parse_request_head, parse_response_head,
+};
+pub use sse::{SseEvent, SseParser, encode_sse_data, encode_sse_event};

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-http: Sans-I/O RFC 9112 HTTP/1.1 client/server, chunked transfer codec, and W3C Server-Sent Events (SSE) parser for Rattle."""
+
+module(
+    name = "rattle_http",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

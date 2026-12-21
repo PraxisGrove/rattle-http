@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use Bool, leb, true, ℕ, ◌&&◌
+
+-- Formal header bounds and framing exclusivity specification for rattle-http (RFC 9112).
+
+abbrev pub valid_header_limits : ℕ → ℕ → Bool
+valid_header_limits header_bytes header_count =
+    leb header_bytes 32768 && leb header_count 128
+
+-- Request smuggling guard: Transfer-Encoding: chunked and Content-Length cannot both be active.
+abbrev pub exclusive_body_framing : Bool → Bool → Bool
+exclusive_body_framing has_chunked has_content_length =
+    if has_chunked then (if has_content_length then Bool.false else true) else true

@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! W3C Server-Sent Events (`text/event-stream`) incremental frame parser and serializer.
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SseEvent {
+    pub event: Option<String>,
+    pub data: String,
+    pub id: Option<String>,
+}
+
+pub struct SseParser {
+    buf: Vec<u8>,
+    cur_event: Option<String>,
+    cur_data: String,
+    has_data: bool,
+    cur_id: Option<String>,
+}
+
+impl SseParser {
+    pub fn new() -> SseParser {
+        SseParser {
+            buf: Vec::with_capacity(4096),
+            cur_event: None,
+            cur_data: String::new(),
+            has_data: false,
+            cur_id: None,
+        }
+    }
+
+    /// Feeds decoded HTTP body bytes (e.g. from `ChunkedDecoder`) and appends completed `SseEvent`s to `out`.
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<SseEvent>) {
+        self.buf.extend_from_slice(bytes);
+
+        loop {
+            let Some((line_end, next_start)) = find_line(&self.buf) else {
+                break;
+            };
+            let line_str = String::from_utf8_lossy(&self.buf[..line_end]).into_owned();
+            self.buf.drain(..next_start);
+            self.process_line(&line_str, out);
+        }
+    }
+
+    fn process_line(&mut self, line: &str, out: &mut Vec<SseEvent>) {
+        if line.is_empty() {
+            if self.has_data {
+                out.push(SseEvent {
+                    event: self.cur_event.take(),
+                    data: std::mem::take(&mut self.cur_data),
+                    id: self.cur_id.clone(),
+                });
+                self.has_data = false;
+            } else {
+                self.cur_event = None;
+            }
+            return;
+        }
+        if line.starts_with(':') {
+            // Comment / heartbeat line
+            return;
+        }
+        let (field, raw_val) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+
+        match field {
+            "event" => {
+                self.cur_event = Some(String::from(raw_val));
+            }
+            "data" => {
+                if self.has_data {
+                    self.cur_data.push('\n');
+                }
+                self.cur_data.push_str(raw_val);
+                self.has_data = true;
+            }
+            "id" => {
+                if !raw_val.contains('\0') {
+                    self.cur_id = Some(String::from(raw_val));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn find_line(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i < buf.len() {
+        if buf[i] == b'\n' {
+            if i > 0 && buf[i - 1] == b'\r' {
+                return Some((i - 1, i + 1));
+            }
+            return Some((i, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn encode_sse_data(data: &str, out: &mut Vec<u8>) {
+    encode_sse_event(None, data, out);
+}
+
+pub fn encode_sse_event(event: Option<&str>, data: &str, out: &mut Vec<u8>) {
+    if let Some(ev) = event {
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(ev.as_bytes());
+        out.extend_from_slice(b"\n");
+    }
+    for line in data.split('\n') {
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\n");
+    }
+    out.extend_from_slice(b"\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SseParser, encode_sse_event};
+    use crate::chunked::{ChunkedDecoder, encode_chunk, encode_chunk_end};
+    use crate::message::{
+        BodyFraming, HttpError, Method, encode_request, parse_request_head, parse_response_head,
+    };
+    use std::vec::Vec;
+
+    #[test]
+    fn http11_chunked_sse_byte_by_byte_streaming_pipeline() {
+        let mut req_wire = Vec::new();
+        encode_request(
+            Method::Post,
+            "/v1/chat/completions",
+            "api.openai.com",
+            &[("Content-Type", "application/json")],
+            Some(b"{\"stream\":true}"),
+            &mut req_wire,
+        );
+        let (req, used) = parse_request_head(&req_wire).unwrap().unwrap();
+        assert_eq!(req.method, Method::Post);
+        assert_eq!(req.path, "/v1/chat/completions");
+        assert_eq!(req.header("Accept-Encoding"), Some("identity"));
+        assert_eq!(req.framing, BodyFraming::ContentLength(15));
+        assert_eq!(&req_wire[used..], b"{\"stream\":true}");
+
+        // Reject HTTP request smuggling (both Transfer-Encoding: chunked and Content-Length)
+        let smuggle = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(
+            parse_request_head(smuggle),
+            Err(HttpError::ConflictingFramingHeaders)
+        );
+
+        // Simulate chunked SSE response fed 3 bytes at a time
+        let mut resp_wire =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+        let mut ev1 = Vec::new();
+        encode_sse_event(Some("message_delta"), "{\"usage\":{\"output_tokens\":42}}", &mut ev1);
+        let mut ev2 = Vec::new();
+        encode_sse_event(None, "[DONE]", &mut ev2);
+        encode_chunk(&ev1, &mut resp_wire);
+        encode_chunk(&ev2, &mut resp_wire);
+        encode_chunk_end(&mut resp_wire);
+
+        let (resp, h_end) = parse_response_head(&resp_wire).unwrap().unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(resp.is_event_stream());
+        assert_eq!(resp.framing, BodyFraming::Chunked);
+
+        let mut chunked = ChunkedDecoder::new();
+        let mut sse = SseParser::new();
+        let mut events = Vec::new();
+        let mut body_scratch = Vec::new();
+
+        let mut idx = h_end;
+        while idx < resp_wire.len() {
+            let end = (idx + 3).min(resp_wire.len());
+            body_scratch.clear();
+            chunked.decode(&resp_wire[idx..end], &mut body_scratch).unwrap();
+            sse.feed(&body_scratch, &mut events);
+            idx = end;
+        }
+        assert!(chunked.is_done());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event.as_deref(), Some("message_delta"));
+        assert_eq!(events[0].data, "{\"usage\":{\"output_tokens\":42}}");
+        assert_eq!(events[1].data, "[DONE]");
+    }
+}
